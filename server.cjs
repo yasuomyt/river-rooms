@@ -19,11 +19,11 @@ function reject(s,reason) {
 wss.on('connection', s => {
   if (wss.clients.size > 500) return s.terminate()
   let room, id, budget=60
-  s.alive=true
+  s.missed=0
   s.on('error',()=>s.terminate())
-  s.on('pong',()=>{s.alive=true})
+  s.on('pong',()=>{s.missed=0})
   const timeout=setTimeout(()=>{if(!room) s.terminate()},15000)
-  const refill=setInterval(()=>{budget=60},5000)
+  const refill=setInterval(()=>{budget=id===1?600:60},5000)
   s.on('close',()=>{
     clearTimeout(timeout)
     clearInterval(refill)
@@ -45,14 +45,14 @@ wss.on('connection', s => {
     if(!room) {
       if(m.op==='create') {
         const key=randomBytes(12).toString('hex')
-        room={key,host:s,guests:new Map(),next:2}
+        budget=600; room={key,host:s,guests:new Map(),next:2}
         rooms.set(key,room)
         id=1
         return send(s,{op:'created',key})
       }
       const target=rooms.get(m.key)
       if(m.op!=='join'||!target || target.host.readyState!==1) return reject(s,'missing')
-      if(target.guests.size>=5) return reject(s,'full')
+      if(target.guests.size>=13) return reject(s,'full')
       if(typeof m.nick!=='string'||!m.nick.trim()||[...m.nick].length>8||/[\x00-\x1f]/.test(m.nick)) return reject(s,'nick')
       room=target
       id=room.next++
@@ -73,8 +73,8 @@ wss.on('connection', s => {
 })
 setInterval(()=>{
   for(const s of wss.clients) {
-    if(!s.alive) s.terminate()
-    else if(s.readyState===1) { s.alive=false; s.ping() }
+    if(s.missed>=3) s.terminate()
+    else if(s.readyState===1) { s.missed++; s.ping() }
   }
-},25000).unref()
+},15000).unref()
 server.listen(Number(process.env.PORT||10000),process.env.BIND_ADDRESS||'0.0.0.0',()=>console.log('River ready'))
