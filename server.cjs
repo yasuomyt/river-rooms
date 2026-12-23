@@ -18,12 +18,12 @@ function reject(s,reason) {
 }
 wss.on('connection', s => {
   if (wss.clients.size > 500) return s.terminate()
-  let room, id, budget=60
+  let room, id, budget=60, audioBudget=150
   s.missed=0
   s.on('error',()=>s.terminate())
   s.on('pong',()=>{s.missed=0})
   const timeout=setTimeout(()=>{if(!room) s.terminate()},15000)
-  const refill=setInterval(()=>{budget=id===1?600:60},5000)
+  const refill=setInterval(()=>{audioBudget=150; budget=id===1?600:60},5000)
   s.on('close',()=>{
     clearTimeout(timeout)
     clearInterval(refill)
@@ -38,7 +38,17 @@ wss.on('connection', s => {
   })
   s.on('message',(buf,binary)=>{
     if (s.readyState!==1) return
-    if(binary || --budget<0 || (id!==1 && buf.length>512)) return s.terminate()
+    if(binary) {
+      if(!room || !s.voice || !s.admitted || buf.length!==640 || --audioBudget<0) return
+      const frame=Buffer.allocUnsafe(644)
+      frame.writeUInt32LE(id)
+      buf.copy(frame,4)
+      for(const dest of [room.host,...room.guests.values()]) {
+        if(dest!==s && dest.admitted && dest.voice && dest.readyState===1 && dest.bufferedAmount<16384) dest.send(frame)
+      }
+      return
+    }
+    if(--budget<0 || (id!==1 && buf.length>512)) return s.terminate()
     let m
     try { m=JSON.parse(buf) } catch { return s.terminate() }
     if(!m || typeof m.op!=='string') return s.terminate()
@@ -47,6 +57,7 @@ wss.on('connection', s => {
         const key=randomBytes(12).toString('hex')
         budget=600; room={key,host:s,guests:new Map(),next:2}
         rooms.set(key,room)
+        s.admitted=true
         id=1
         return send(s,{op:'created',key})
       }
@@ -60,11 +71,15 @@ wss.on('connection', s => {
       send(s,{op:'joined',id})
       return send(room.host,{op:'join',id,nick:m.nick.trim()})
     }
+    if(m.op==='voice' && s.admitted && !s.voice) {
+      s.voice=true
+      return send(s,{op:'voice'})
+    }
     if(id===1) {
       const g=room.guests.get(m.id)
       if(!g) return
       if(m.op==='reject') return reject(g,'seat')
-      if(m.op==='view' && typeof m.body==='string') send(g,{op:'view',body:m.body})
+      if(m.op==='view' && typeof m.body==='string') { g.admitted=true; send(g,{op:'view',body:m.body}) }
     } else if(m.op==='act' && Number.isSafeInteger(m.rev) && Number.isSafeInteger(m.total)
         && m.total>=0 && m.total<=100000000 && ['fold','call','raise','allin'].includes(m.move)) {
       send(room.host,{op:'act',id,rev:m.rev,move:m.move,total:m.total})
