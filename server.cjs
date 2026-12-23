@@ -9,12 +9,28 @@ const server = http.createServer((req,res) => {
 const wss = new WebSocketServer({server,path:'/river',maxPayload:131072,perMessageDeflate:false})
 function send(s,data) {
   if (s?.readyState !== 1) return
-  if (s.bufferedAmount > 524288) return s.terminate()
+  if (s.bufferedAmount > 524288) { s.cause='congestion'; return s.terminate() }
   s.send(JSON.stringify(data))
 }
+// A room invitation never grants ownership of an existing seat.
+function forget(room,id,s) {
+  if(rooms.get(room.key)!==room || (id===1?room.host:room.guests.get(id))!==s) return
+  clearTimeout(s.expiry)
+  if(id===1) {
+    rooms.delete(room.key)
+    for(const g of room.guests.values()) {
+      clearTimeout(g.expiry)
+      if(g.readyState===1) reject(g,'closed')
+    }
+  } else {
+    room.guests.delete(id)
+    send(room.host,{op:'leave',id})
+  }
+}
 function reject(s,reason) {
+  s.final=true
   send(s,{op:'error',reason})
-  s.close(1008)
+  s.close(1008,reason)
 }
 wss.on('connection', s => {
   if (wss.clients.size > 500) return s.terminate()
@@ -24,17 +40,15 @@ wss.on('connection', s => {
   s.on('pong',()=>{s.missed=0})
   const timeout=setTimeout(()=>{if(!room) s.terminate()},15000)
   const refill=setInterval(()=>{audioBudget=150; budget=id===1?600:60},5000)
-  s.on('close',()=>{
+  s.on('close',code=>{
     clearTimeout(timeout)
     clearInterval(refill)
-    if(!room) return
-    if(id===1) {
-      rooms.delete(room.key)
-      for(const g of room.guests.values()) reject(g,'closed')
-    } else {
-      room.guests.delete(id)
-      send(room.host,{op:'leave',id})
-    }
+    if(!room || rooms.get(room.key)!==room || (id===1?room.host:room.guests.get(id))!==s) return
+    const hold=s.ticket && s.admitted && !s.final && code!==4001
+    console.log('disconnect',id===1?'host':'guest',code,hold?'holding':'left',s.cause||'socket')
+    if(!hold) return forget(room,id,s)
+    if(id===1) for(const g of room.guests.values()) send(g,{op:'host_wait'})
+    s.expiry=setTimeout(()=>forget(room,id,s),55000)
   })
   s.on('message',(buf,binary)=>{
     if (s.readyState!==1) return
@@ -48,11 +62,37 @@ wss.on('connection', s => {
       }
       return
     }
-    if(--budget<0 || (id!==1 && buf.length>512)) return s.terminate()
+    if(id!==1 && buf.length>512) return reject(s,'size')
+    if(--budget<0) return reject(s,'rate')
     let m
     try { m=JSON.parse(buf) } catch { return s.terminate() }
     if(!m || typeof m.op!=='string') return s.terminate()
     if(!room) {
+      if(m.op==='resume') {
+        const target=rooms.get(m.key)
+        const old=target && (m.id===1 ? target.host : target.guests.get(m.id))
+        if(!old || !old.ticket || old.final || !old.admitted || m.ticket!==old.ticket) return reject(s,'expired')
+        clearTimeout(old.expiry)
+        room=target
+        id=m.id
+        s.admitted=true
+        s.nick=old.nick
+        s.ticket=old.ticket
+        s.lastView=old.lastView
+        if(id===1) { room.host=s; budget=600 }
+        else room.guests.set(id,s)
+        old.terminate()
+        send(s,{op:'resumed',id,waiting:room.host.readyState!==1})
+        if(id===1) {
+          send(s,{op:'roster',users:Array.from(room.guests,([id,g])=>({id,nick:g.nick}))})
+          for(const g of room.guests.values()) send(g,{op:'host_back'})
+        } else if(room.host.ticket) {
+          send(room.host,{op:'sync',id})
+        } else if(s.lastView) send(s,{op:'view',body:s.lastView})
+        console.log('resumed',id===1?'host':'guest')
+        return
+      }
+      if(m.resume===true) s.ticket=randomBytes(24).toString('hex')
       if(m.op==='create') {
         const key=randomBytes(12).toString('hex')
         budget=600; room={key,host:s,guests:new Map(),next:2}
@@ -60,7 +100,7 @@ wss.on('connection', s => {
         s.nick=typeof m.nick==='string' && [...m.nick.trim()].length<=8 ? m.nick.trim() : ''
         s.admitted=true
         id=1
-        return send(s,{op:'created',key})
+        return send(s,{op:'created',key,ticket:s.ticket})
       }
       const target=rooms.get(m.key)
       if(m.op!=='join'||!target || target.host.readyState!==1) return reject(s,'missing')
@@ -70,9 +110,11 @@ wss.on('connection', s => {
       room=target
       id=room.next++
       room.guests.set(id,s)
-      send(s,{op:'joined',id})
+      send(s,{op:'joined',id,ticket:s.ticket})
       return send(room.host,{op:'join',id,nick:m.nick.trim()})
     }
+    if(m.op==='quit') { s.final=true; forget(room,id,s); return s.close(4001) }
+    if(m.op==='pulse') return send(s,{op:'pulse'})
     if(m.op==='chat') {
       if(!s.admitted || !s.nick || typeof m.text!=='string') return
       const text=m.text.trim()
@@ -93,7 +135,7 @@ wss.on('connection', s => {
       const g=room.guests.get(m.id)
       if(!g) return
       if(m.op==='reject') return reject(g,'seat')
-      if(m.op==='view' && typeof m.body==='string') { g.admitted=true; send(g,{op:'view',body:m.body}) }
+      if(m.op==='view' && typeof m.body==='string') { g.admitted=true; if(!s.ticket && g.ticket) g.lastView=m.body; send(g,{op:'view',body:m.body}) }
     } else if(m.op==='act' && Number.isSafeInteger(m.rev) && Number.isSafeInteger(m.total)
         && m.total>=0 && m.total<=100000000 && ['fold','call','raise','allin'].includes(m.move)) {
       send(room.host,{op:'act',id,rev:m.rev,move:m.move,total:m.total})
@@ -102,7 +144,7 @@ wss.on('connection', s => {
 })
 setInterval(()=>{
   for(const s of wss.clients) {
-    if(s.missed>=3) s.terminate()
+    if(s.missed>=3) { s.cause='heartbeat'; s.terminate() }
     else if(s.readyState===1) { s.missed++; s.ping() }
   }
 },15000).unref()
