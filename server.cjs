@@ -18,7 +18,7 @@ function reject(s,reason) {
 }
 wss.on('connection', s => {
   if (wss.clients.size > 500) return s.terminate()
-  let room, id, budget=60, audioBudget=150
+  let room, id, budget=60, audioBudget=150, lastChat=0
   s.missed=0
   s.on('error',()=>s.terminate())
   s.on('pong',()=>{s.missed=0})
@@ -57,6 +57,7 @@ wss.on('connection', s => {
         const key=randomBytes(12).toString('hex')
         budget=600; room={key,host:s,guests:new Map(),next:2}
         rooms.set(key,room)
+        s.nick=typeof m.nick==='string' && [...m.nick.trim()].length<=8 ? m.nick.trim() : ''
         s.admitted=true
         id=1
         return send(s,{op:'created',key})
@@ -65,11 +66,24 @@ wss.on('connection', s => {
       if(m.op!=='join'||!target || target.host.readyState!==1) return reject(s,'missing')
       if(target.guests.size>=13) return reject(s,'full')
       if(typeof m.nick!=='string'||!m.nick.trim()||[...m.nick].length>8||/[\x00-\x1f]/.test(m.nick)) return reject(s,'nick')
+      s.nick=m.nick.trim()
       room=target
       id=room.next++
       room.guests.set(id,s)
       send(s,{op:'joined',id})
       return send(room.host,{op:'join',id,nick:m.nick.trim()})
+    }
+    if(m.op==='chat') {
+      if(!s.admitted || !s.nick || typeof m.text!=='string') return
+      const text=m.text.trim()
+      const now=Date.now()
+      if(!text || [...text].length>100 || /[\x00-\x1f\x7f]/.test(text) || now-lastChat<250) return
+      lastChat=now
+      const msg={op:'chat',nick:s.nick,text,at:Math.floor(now/1000)}
+      for(const dest of [room.host,...room.guests.values()]) {
+        if(dest.admitted && dest.bufferedAmount<65536) send(dest,msg)
+      }
+      return
     }
     if(m.op==='voice' && s.admitted && !s.voice) {
       s.voice=true
