@@ -3,6 +3,25 @@ const {randomBytes} = require('node:crypto')
 const {WebSocketServer} = require('ws')
 const rooms = new Map()
 const server = http.createServer((req,res) => {
+  const requestPath=req.url.split('?',1)[0]
+  if(requestPath.startsWith('/updates/')) {
+    const name=requestPath.slice(9)
+    if(!['GET','HEAD'].includes(req.method) || !/^(latest[.]json|game-[1-9][0-9]{0,8}[.]zip)$/.test(name)) {
+      res.writeHead(404);return res.end()
+    }
+    const manifest=name==='latest.json'
+    const file=require('node:path').join(__dirname,'updates',name)
+    const fs=require('node:fs')
+    return fs.stat(file,(err,stat)=>{
+      if(err || !stat.isFile()){res.writeHead(404);return res.end()}
+      res.writeHead(200,{'Content-Length':stat.size,
+        'Content-Type':manifest?'application/json; charset=utf-8':'application/zip',
+        'Cache-Control':manifest?'no-store':'public, max-age=86400, immutable',
+        'X-Content-Type-Options':'nosniff'})
+      if(req.method==='HEAD')return res.end()
+      require('node:stream').pipeline(fs.createReadStream(file),res,()=>{})
+    })
+  }
   res.writeHead(['/','/health'].includes(req.url) ? 200 : 404, {'Content-Type':'text/plain'})
   res.end('River 11 relay online')
 })
