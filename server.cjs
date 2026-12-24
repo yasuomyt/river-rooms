@@ -6,7 +6,7 @@ const server = http.createServer((req,res) => {
   const requestPath=req.url.split('?',1)[0]
   if(requestPath.startsWith('/updates/')) {
     const name=requestPath.slice(9)
-    if(!['GET','HEAD'].includes(req.method) || !/^(latest[.]json|game-[1-9][0-9]{0,8}[.]zip)$/.test(name)) {
+    if(!['GET','HEAD'].includes(req.method) || !/^(latest[.]json|game-[1-9][0-9]{0,8}[.]zip|patch-[1-9][0-9]{0,8}-[1-9][0-9]{0,8}[.]bin)$/.test(name)) {
       res.writeHead(404);return res.end()
     }
     const manifest=name==='latest.json'
@@ -15,7 +15,7 @@ const server = http.createServer((req,res) => {
     return fs.stat(file,(err,stat)=>{
       if(err || !stat.isFile()){res.writeHead(404);return res.end()}
       res.writeHead(200,{'Content-Length':stat.size,
-        'Content-Type':manifest?'application/json; charset=utf-8':'application/zip',
+        'Content-Type':manifest?'application/json; charset=utf-8':name.endsWith('.bin')?'application/octet-stream':'application/zip',
         'Cache-Control':manifest?'no-store':'public, max-age=86400, immutable',
         'X-Content-Type-Options':'nosniff'})
       if(req.method==='HEAD')return res.end()
